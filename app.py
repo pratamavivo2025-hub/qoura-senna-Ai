@@ -18,8 +18,10 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
-OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+AVAILABLE_MODELS = ["Deepseek", "Chatgpt", "GLM"]
+DEFAULT_MODEL = "Deepseek"
+ENRAI_BASE_URL = "https://enrai.web.id/v1"
+ENRAI_URL = f"{ENRAI_BASE_URL}/chat/completions"
 TAVILY_URL = "https://api.tavily.com/search"
 TIMEZONE = ZoneInfo("Asia/Jakarta")
 
@@ -140,16 +142,16 @@ def format_sources(sources):
     return json.dumps(sources, ensure_ascii=False, indent=2) if sources else "Tidak ada sumber web yang tersedia."
 
 # =========================================================
-# MODEL CALL WITH CONTINUATION WHEN OUTPUT IS CUT OFF
+# MODEL CALL WITH RETRY & CONTINUATION WHEN OUTPUT IS CUT OFF
 # =========================================================
 
-def _post_chat(messages, temperature, max_tokens):
-    api_key = get_secret("OPENROUTER_API_KEY")
+def _post_chat(messages, model_name, temperature, max_tokens):
+    api_key = get_secret("ENRAI_API_KEY")
     if not api_key:
-        raise RuntimeError("OPENROUTER_API_KEY belum ditemukan di Streamlit Secrets.")
+        raise RuntimeError("ENRAI_API_KEY belum ditemukan di Streamlit Secrets.")
 
     payload = {
-        "model": MODEL,
+        "model": model_name,
         "messages": messages,
         "temperature": temperature,
         "max_tokens": max_tokens,
@@ -157,33 +159,49 @@ def _post_chat(messages, temperature, max_tokens):
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
-        "HTTP-Referer": "https://streamlit.io",
-        "X-Title": "Quora AI 3.0 Glass Intelligence Workspace",
     }
-    try:
-        response = requests.post(OPENROUTER_URL, headers=headers, json=payload, timeout=180)
-    except requests.Timeout:
-        raise RuntimeError("OpenRouter timeout. Jawaban belum lengkap; coba ulangi.")
-    except requests.RequestException as error:
-        raise RuntimeError(f"Koneksi OpenRouter gagal: {error}")
 
-    if not response.ok:
+    last_error = None
+    # Retry 1x jika terkena 429 (rate limit 20 req/menit) atau 502 (upstream error)
+    for attempt in range(2):
+        try:
+            response = requests.post(ENRAI_URL, headers=headers, json=payload, timeout=180)
+        except requests.Timeout:
+            raise RuntimeError("Enrai API timeout. Jawaban belum lengkap; coba ulangi.")
+        except requests.RequestException as error:
+            raise RuntimeError(f"Koneksi Enrai API gagal: {error}")
+
+        if response.ok:
+            break
+
         try:
             detail = response.json().get("error", {}).get("message", "")
         except ValueError:
             detail = response.text[:250]
+
+        if response.status_code in (429, 502) and attempt == 0:
+            time.sleep(3)
+            last_error = f"HTTP {response.status_code}: {detail}"
+            continue
+
+        if response.status_code == 401:
+            raise RuntimeError(f"Enrai HTTP 401: API key tidak valid atau belum diatur. {detail}")
         if response.status_code == 429:
-            raise RuntimeError(f"HTTP 429: rate limit/provider sibuk. {detail}")
-        raise RuntimeError(f"OpenRouter HTTP {response.status_code}: {str(detail)[:300]}")
+            raise RuntimeError(f"Enrai HTTP 429: Rate limit tercapai (maks 20 req/menit). {detail}")
+        if response.status_code == 502:
+            raise RuntimeError(f"Enrai HTTP 502: Upstream provider gagal merespons. {detail}")
+        raise RuntimeError(f"Enrai HTTP {response.status_code}: {str(detail)[:300]}")
+    else:
+        raise RuntimeError(last_error or "Gagal menghubungi Enrai API.")
 
     try:
         data = response.json()
     except ValueError:
-        raise RuntimeError("Respons OpenRouter bukan JSON valid.")
+        raise RuntimeError("Respons Enrai API bukan JSON valid.")
 
     choices = data.get("choices", [])
     if not choices:
-        raise RuntimeError("OpenRouter tidak mengembalikan choices.")
+        raise RuntimeError("Enrai API tidak mengembalikan choices.")
     message = choices[0].get("message") or {}
     content = message.get("content")
     if not isinstance(content, str) or not content.strip():
@@ -191,7 +209,7 @@ def _post_chat(messages, temperature, max_tokens):
     finish_reason = choices[0].get("finish_reason", "unknown")
     return content.strip(), finish_reason
 
-def call_model(system_prompt, user_prompt, temperature=0.25, max_tokens=2600, max_continuations=2):
+def call_model(system_prompt, user_prompt, model_name, temperature=0.25, max_tokens=2600, max_continuations=2):
     """
     If finish_reason indicates the output hit the token limit, ask the model
     to continue from its last response. Continuation is capped to control cost.
@@ -200,7 +218,7 @@ def call_model(system_prompt, user_prompt, temperature=0.25, max_tokens=2600, ma
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_prompt},
     ]
-    answer, finish_reason = _post_chat(messages, temperature, max_tokens)
+    answer, finish_reason = _post_chat(messages, model_name, temperature, max_tokens)
     continuation_count = 0
 
     while finish_reason == "length" and continuation_count < max_continuations:
@@ -214,7 +232,7 @@ def call_model(system_prompt, user_prompt, temperature=0.25, max_tokens=2600, ma
                 "Jika perlu, ringkas bagian tersisa agar selesai."
             ),
         })
-        extra, finish_reason = _post_chat(messages, temperature, max_tokens)
+        extra, finish_reason = _post_chat(messages, model_name, temperature, max_tokens)
         answer += "\n\n" + extra
         continuation_count += 1
 
@@ -226,7 +244,7 @@ def call_model(system_prompt, user_prompt, temperature=0.25, max_tokens=2600, ma
         )
     return answer
 
-def ask_agent(agent, question, topic, timestamp, sources):
+def ask_agent(agent, question, topic, timestamp, sources, model_name):
     system_prompt = f"""
 Kamu adalah {agent['name']} di Quora AI.
 TOPIK: {topic}
@@ -258,9 +276,9 @@ HASIL PENCARIAN WEB:
 Lakukan analisis yang cukup mendalam, tetapi jangan mengulang ide.
 Jangan menganggap tanggal publikasi sama dengan periode data.
 """
-    return call_model(system_prompt, user_prompt, temperature=0.3, max_tokens=2600)
+    return call_model(system_prompt, user_prompt, model_name=model_name, temperature=0.3, max_tokens=2600)
 
-def cross_agent_review(question, topic, timestamp, sources, agent_results):
+def cross_agent_review(question, topic, timestamp, sources, agent_results, model_name):
     system_prompt = f"""
 Kamu adalah SENNA CROSS-AGENT REVIEWER.
 Karakter: independen, adil, skeptis terhadap semua agen, dan tidak sekadar menyetujui mayoritas.
@@ -299,7 +317,7 @@ Audit secara kritis dan susun jawaban akhir. Jangan sekadar merangkum atau menga
 Jika agen berbeda pendapat, jelaskan titik sengketa dan bukti mana yang lebih kuat.
 Akhiri dengan kesimpulan terkalibrasi, batasan utama, dan langkah verifikasi berikutnya bila relevan.
 """
-    return call_model(system_prompt, user_prompt, temperature=0.15, max_tokens=3600)
+    return call_model(system_prompt, user_prompt, model_name=model_name, temperature=0.15, max_tokens=3600)
 
 # =========================================================
 # SMART ENTITY TAGS — INLINE RECOGNITION
@@ -311,7 +329,7 @@ SMART_ENTITIES = [
     "capital allocation", "compound interest", "compounding", "drawdown",
     "volatility", "liquidity", "inflation", "interest rates", "suku bunga",
     "Bitcoin", "Ethereum", "BTC", "ETH", "TSMC", "ASML", "NVIDIA", "Nvidia",
-    "Apple", "Microsoft", "Alphabet", "Google", "Tesla", "BNY", "OpenRouter",
+    "Apple", "Microsoft", "Alphabet", "Google", "Tesla", "BNY", "Enrai",
     "Tavily", "GDP", "PDB", "ROIC", "ROE", "EPS", "IPO", "ETF", "SPY",
     "falsifiability", "correlation", "causation", "korelasi", "kausalitas",
     "Bayesian", "Bayes", "game theory", "teori permainan", "network effect",
@@ -659,12 +677,21 @@ with st.sidebar:
     st.divider()
 
     st.markdown("##### SYSTEM STATUS")
-    st.caption("MODEL")
-    st.code("Nemotron 3 Ultra · Free", language=None)
+    st.caption("COMBO MODEL (ENRAI)")
+    selected_model = st.selectbox(
+        "Pilih model Enrai",
+        AVAILABLE_MODELS,
+        index=AVAILABLE_MODELS.index(DEFAULT_MODEL),
+        label_visibility="collapsed",
+    )
     st.caption("AGENT PIPELINE")
     st.markdown("`03 Agents`  →  `01 Reviewer`")
     st.caption("LOCAL TIME")
     st.markdown(f"**{now_wib()}**")
+    if get_secret("ENRAI_API_KEY"):
+        st.markdown(":green[● Enrai API configured]")
+    else:
+        st.markdown(":red[● ENRAI_API_KEY missing]")
     if get_secret("TAVILY_API_KEY"):
         st.markdown(":green[● Web search configured]")
     else:
@@ -714,16 +741,18 @@ elif page == "Agent Registry":
 elif page == "Model & System":
     st.markdown('<div class="hero"><div class="hero-label">SYSTEM CONTROL</div><h1>Model & runtime.</h1><div class="hero-subtitle">Konfigurasi aplikasi dan status integrasi.</div></div>', unsafe_allow_html=True)
     with st.container(border=True):
-        st.markdown("**Model ID**")
-        st.code(MODEL, language=None)
+        st.markdown("**Active Combo Model**")
+        st.code(selected_model, language=None)
         st.markdown("**LLM gateway**")
-        st.code("OpenRouter Chat Completions", language=None)
+        st.code("Enrai API (https://enrai.web.id/v1/chat/completions)", language=None)
+        st.markdown("**Rate limit Enrai**")
+        st.write("20 requests/menit per key (burst 5).")
         st.markdown("**Web search**")
         st.write("Tavily aktif" if get_secret("TAVILY_API_KEY") else "Tavily belum aktif — tambahkan TAVILY_API_KEY di Streamlit Secrets.")
         st.markdown("**Pipeline per pertanyaan**")
         st.write("1 pencarian web + 3 analisis independen + 1 cross-agent review. Protokol 3.0 menekankan pemecahan klaim, bukti tandingan, kalibrasi keyakinan, dan audit sumber. Jika output terpotong, tiap panggilan model dapat melakukan maksimal 2 lanjutan.")
         st.markdown("**Secret checks**")
-        st.write("OPENROUTER_API_KEY:", "Terdeteksi" if get_secret("OPENROUTER_API_KEY") else "Belum ditemukan")
+        st.write("ENRAI_API_KEY:", "Terdeteksi" if get_secret("ENRAI_API_KEY") else "Belum ditemukan")
         st.write("TAVILY_API_KEY:", "Terdeteksi" if get_secret("TAVILY_API_KEY") else "Belum ditemukan")
     st.warning("Continuation membantu ketika model benar-benar mencapai batas token, tetapi tidak bisa memperbaiki semua jenis pemotongan atau kesalahan provider. Lebih banyak token/lanjutan juga dapat menambah waktu dan penggunaan API.")
 
@@ -737,7 +766,7 @@ else:
     col_a, col_b = st.columns([3, 1])
     with col_a:
         st.markdown(f"### {selected_topic}")
-        st.caption("Three independent agents. One critical reviewer.")
+        st.caption(f"Three independent agents. One critical reviewer. · Model: {selected_model}")
     with col_b:
         st.markdown(f"<div style='text-align:right;color:#9aa4b5;font-size:.8rem;padding-top:1rem'>{now_wib()}</div>", unsafe_allow_html=True)
 
@@ -831,9 +860,9 @@ else:
             progress = st.progress(0)
 
             for index, agent in enumerate(agents):
-                status_box.write(f"Analyzing · {agent['name']}")
+                status_box.write(f"Analyzing · {agent['name']} ({selected_model})")
                 try:
-                    answer = ask_agent(agent, question, selected_topic, timestamp, sources)
+                    answer = ask_agent(agent, question, selected_topic, timestamp, sources, selected_model)
                     run_record["agent_results"][agent["name"]] = answer
                     successful[agent["name"]] = answer
                 except Exception as error:
@@ -841,10 +870,10 @@ else:
                 progress.progress((index + 1) / 4)
 
             if successful:
-                status_box.write("Cross-agent review · auditing claims and sources")
+                status_box.write(f"Cross-agent review · auditing claims and sources ({selected_model})")
                 try:
                     run_record["final_answer"] = cross_agent_review(
-                        question, selected_topic, timestamp, sources, successful
+                        question, selected_topic, timestamp, sources, successful, selected_model
                     )
                 except Exception as error:
                     run_record["final_answer"] = f"ERROR: {type(error).__name__}: {error}"
